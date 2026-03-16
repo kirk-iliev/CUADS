@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LLRF Anomaly Detection</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --card: #1a1d2e;
+      --border: #2a2d3e;
+      --text: #e0e0e0;
+      --text-dim: #888;
+      --accent: #4fc3f7;
+      --green: #66bb6a;
+      --yellow: #ffa726;
+      --red: #ef5350;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    h1 {
+      font-size: 1.3rem;
+      color: var(--accent);
+      margin-bottom: 20px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    h1 .dot {
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      background: var(--green);
+      animation: pulse 2s infinite;
+    }
+    h1 .dot.error { background: var(--red); }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .card .label {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--text-dim);
+      margin-bottom: 6px;
+    }
+    .card .value {
+      font-size: 1.8rem;
+      font-weight: bold;
+    }
+    .card .value.normal { color: var(--green); }
+    .card .value.warning { color: var(--yellow); }
+    .card .value.anomaly { color: var(--red); }
+    .card .sub {
+      font-size: 0.7rem;
+      color: var(--text-dim);
+      margin-top: 4px;
+    }
+
+    .chart-container {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 24px;
+    }
+    .chart-container h2 {
+      font-size: 0.85rem;
+      color: var(--text-dim);
+      margin-bottom: 12px;
+    }
+    canvas { width: 100% !important; }
+
+    .table-container {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      overflow-x: auto;
+    }
+    .table-container h2 {
+      font-size: 0.85rem;
+      color: var(--text-dim);
+      margin-bottom: 12px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+    th, td { padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; font-size: 0.65rem; }
+    td.score { font-weight: bold; }
+    .status-bar {
+      font-size: 0.65rem;
+      color: var(--text-dim);
+      margin-top: 16px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .controls {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+      align-items: center;
+    }
+    .controls select, .controls button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 10px;
+      font-family: inherit;
+      font-size: 0.75rem;
+      cursor: pointer;
+    }
+    .controls button:hover { border-color: var(--accent); }
+    .controls label { font-size: 0.7rem; color: var(--text-dim); }
+  </style>
+  <!-- Chart.js from CDN – lightweight charting -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+</head>
+<body>
+
+  <h1>
+    <span class="dot" id="statusDot"></span>
+    LLRF Anomaly Detection — Live Dashboard
+  </h1>
+
+  <!-- KPI cards -->
+  <div class="grid" id="kpiGrid">
+    <div class="card">
+      <div class="label">Current Score</div>
+      <div class="value" id="currentScore">—</div>
+      <div class="sub" id="currentTime">waiting for data …</div>
+    </div>
+    <div class="card">
+      <div class="label">Session Mean</div>
+      <div class="value" id="meanScore">—</div>
+      <div class="sub" id="meanSub">&nbsp;</div>
+    </div>
+    <div class="card">
+      <div class="label">Session Max</div>
+      <div class="value" id="maxScore">—</div>
+      <div class="sub" id="maxSub">&nbsp;</div>
+    </div>
+    <div class="card">
+      <div class="label">Context Window</div>
+      <div class="value" id="contextSteps">—</div>
+      <div class="sub" id="contextSub">of 24 hours</div>
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="controls">
+    <label>Show last</label>
+    <select id="windowSelect">
+      <option value="100">100 points</option>
+      <option value="500">500 points</option>
+      <option value="1000" selected>1 000 points</option>
+      <option value="5000">5 000 points</option>
+    </select>
+    <label>Refresh</label>
+    <select id="refreshSelect">
+      <option value="2000">2 s</option>
+      <option value="5000" selected>5 s</option>
+      <option value="10000">10 s</option>
+      <option value="30000">30 s</option>
+    </select>
+    <button id="pauseBtn">⏸ Pause</button>
+  </div>
+
+  <!-- Time-series chart for anomaly scores -->
+  <div class="chart-container">
+    <h2>Anomaly Score Over Time</h2>
+    <canvas id="scoreChart" height="260"></canvas>
+  </div>
+
+  <!-- Time-series chart for raw PV signals -->
+  <div class="chart-container">
+    <h2>Raw PV Signals</h2>
+    <canvas id="signalChart" height="260"></canvas>
+  </div>
+
+  <!-- Recent scores table -->
+  <div class="table-container">
+    <h2>Recent Scores (newest first)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Timestamp (UTC)</th>
+          <th>Score</th>
+          <th>Full Window</th>
+          <th>Steps</th>
+        </tr>
+      </thead>
+      <tbody id="scoreTable"></tbody>
+    </table>
+  </div>
+
+  <div class="status-bar">
+    <span id="statusLeft">Connecting …</span>
+    <span id="statusRight"></span>
+  </div>
+
+<script>
+(function () {
+  // ── State ────────────────────────────────────────────────────────────
+  let records = [];
+  let paused = false;
+  let refreshTimer = null;
+  let scoreChart = null;
+  let signalChart = null;
+  const colors = ["#ff7043", "#66bb6a", "#42a5f5", "#ffa726"];
+
+  const $ = (sel) => document.querySelector(sel);
+
+  // ── Chart setup ──────────────────────────────────────────────────────
+  function initCharts() {
+    // Anomaly score chart
+    const ctx1 = $("#scoreChart").getContext("2d");
+    scoreChart = new Chart(ctx1, {
+      type: "line",
+      data: {
+        datasets: [{
+          label: "Anomaly Score",
+          data: [],
+          borderColor: "#4fc3f7",
+          backgroundColor: "rgba(79,195,247,0.08)",
+          borderWidth: 1.5,
+          pointRadius: 0,
+          tension: 0.2,
+          fill: true,
+        }]
+      },
+      options: {
+        responsive: true,
+        animation: false,
+        scales: {
+          x: {
+            type: "time",
+            time: { tooltipFormat: "HH:mm:ss", displayFormats: { minute: "HH:mm", hour: "HH:mm" } },
+            ticks: { color: "#888", font: { size: 10 } },
+            grid: { color: "#2a2d3e" },
+          },
+          y: {
+            beginAtZero: true,
+            ticks: { color: "#888", font: { size: 10 } },
+            grid: { color: "#2a2d3e" },
+          }
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: { mode: "index", intersect: false },
+        },
+        interaction: { mode: "nearest", axis: "x", intersect: false },
+      }
+    });
+
+    // Raw signals chart
+    const ctx2 = $("#signalChart").getContext("2d");
+    signalChart = new Chart(ctx2, {
+      type: "line",
+      data: { datasets: [] },
+      options: {
+        responsive: true,
+        animation: false,
+        scales: {
+          x: {
+            type: "time",
+            time: { tooltipFormat: "HH:mm:ss", displayFormats: { minute: "HH:mm", hour: "HH:mm" } },
+            ticks: { color: "#888", font: { size: 10 } },
+            grid: { color: "#2a2d3e" },
+          },
+          y: {
+            ticks: { color: "#888", font: { size: 10 } },
+            grid: { color: "#2a2d3e" },
+          }
+        },
+        plugins: {
+          legend: { display: true, labels: { color: "#ddd", font: { size: 11 } } },
+          tooltip: { mode: "index", intersect: false },
+        },
+        interaction: { mode: "nearest", axis: "x", intersect: false },
+      }
+    });
+  }
+
+  // ── Score classification ─────────────────────────────────────────────
+  // Use calibrated thresholds from the streaming records if available,
+  // otherwise fall back to defaults.
+  let thresholdWarning = 0.5;
+  let thresholdAnomaly = 1.0;
+
+  function scoreClass(val) {
+    if (val == null) return "normal";
+    if (val > thresholdAnomaly) return "anomaly";
+    if (val > thresholdWarning) return "warning";
+    return "normal";
+  }
+
+  // ── Update UI ────────────────────────────────────────────────────────
+  function updateUI() {
+    if (records.length === 0) return;
+
+    const latest = records[records.length - 1];
+    const score = latest.anomaly_score;
+
+    // Update thresholds from record data if available
+    if (latest.threshold_warning != null) thresholdWarning = latest.threshold_warning;
+    if (latest.threshold_anomaly != null) thresholdAnomaly = latest.threshold_anomaly;
+
+    // KPI cards
+    const el = $("#currentScore");
+    el.textContent = score != null ? score.toFixed(4) : "—";
+    el.className = "value " + scoreClass(score);
+    $("#currentTime").textContent = latest.timestamp
+      ? new Date(latest.timestamp).toLocaleTimeString() : "";
+
+    const scores = records.map(r => r.anomaly_score).filter(v => v != null);
+    if (scores.length > 0) {
+      const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
+      const max = Math.max(...scores);
+      $("#meanScore").textContent = mean.toFixed(4);
+      $("#meanScore").className = "value " + scoreClass(mean);
+      $("#meanSub").textContent = `over ${scores.length} samples`;
+      $("#maxScore").textContent = max.toFixed(4);
+      $("#maxScore").className = "value " + scoreClass(max);
+    }
+
+    $("#contextSteps").textContent = latest.context_steps ?? "—";
+    const ctxClass = (latest.context_steps ?? 0) >= 24 ? "normal" : "warning";
+    $("#contextSteps").className = "value " + ctxClass;
+
+    // Anomaly score chart
+    const scoreData = records.map(r => ({
+      x: new Date(r.timestamp),
+      y: r.anomaly_score,
+    }));
+    scoreChart.data.datasets[0].data = scoreData;
+    scoreChart.update();
+
+    // Raw signals chart — build datasets per PV.
+    // Scan from newest to oldest to find the first record that carries pv_values
+    // (older records written before this field was added won't have it).
+    const pvRecord = records.slice().reverse().find(r => r.pv_values && Object.keys(r.pv_values).length > 0);
+    const pvNames = pvRecord ? Object.keys(pvRecord.pv_values) : [];
+    signalChart.data.datasets = pvNames.map((pvName, idx) => ({
+      label: pvName.split(":").pop(),  // short name
+      data: records.map(r => ({
+        x: new Date(r.timestamp),
+        y: r.pv_values?.[pvName],
+      })),
+      borderColor: colors[idx % colors.length],
+      backgroundColor: `rgba(${parseInt(colors[idx % colors.length].slice(1, 3), 16)}, 150)`,
+      borderWidth: 1.5,
+      pointRadius: 0,
+      tension: 0.1,
+      fill: false,
+    }));
+    signalChart.update();
+
+    // Table (newest first, show last 20)
+    const tbody = $("#scoreTable");
+    const rows = records.slice(-20).reverse();
+    tbody.innerHTML = rows.map(r => {
+      const cls = scoreClass(r.anomaly_score);
+      return `<tr>
+        <td>${r.timestamp ? new Date(r.timestamp).toLocaleString() : "—"}</td>
+        <td class="score" style="color:var(--${cls === "normal" ? "green" : cls === "warning" ? "yellow" : "red"})">${r.anomaly_score != null ? r.anomaly_score.toFixed(4) : "—"}</td>
+        <td>${r.has_full_window ? "✓" : "partial"}</td>
+        <td>${r.context_steps ?? "—"}/24</td>
+      </tr>`;
+    }).join("");
+
+    // Status bar
+    $("#statusLeft").textContent = `Last update: ${new Date(latest.timestamp).toLocaleTimeString()} · ${records.length} records loaded`;
+    $("#statusRight").textContent = paused ? "⏸ Paused" : `Refreshing every ${$("#refreshSelect").value / 1000}s`;
+    $("#statusDot").className = "dot" + (score != null ? "" : " error");
+  }
+
+  // ── Fetch data ───────────────────────────────────────────────────────
+  async function fetchData() {
+    if (paused) return;
+    const n = parseInt($("#windowSelect").value);
+    try {
+      const resp = await fetch(`/api/latest?n=${n}`);
+      const json = await resp.json();
+      if (json.records && json.records.length > 0) {
+        records = json.records;
+        updateUI();
+      } else {
+        $("#statusLeft").textContent = "No data yet — is the streaming daemon running?";
+        $("#statusDot").className = "dot error";
+      }
+    } catch (err) {
+      $("#statusLeft").textContent = "Connection error: " + err.message;
+      $("#statusDot").className = "dot error";
+    }
+  }
+
+  // ── Scheduling ───────────────────────────────────────────────────────
+  function scheduleRefresh() {
+    if (refreshTimer) clearInterval(refreshTimer);
+    const ms = parseInt($("#refreshSelect").value);
+    refreshTimer = setInterval(fetchData, ms);
+  }
+
+  // ── Event handlers ───────────────────────────────────────────────────
+  $("#refreshSelect").addEventListener("change", scheduleRefresh);
+  $("#windowSelect").addEventListener("change", fetchData);
+  $("#pauseBtn").addEventListener("click", () => {
+    paused = !paused;
+    $("#pauseBtn").textContent = paused ? "▶ Resume" : "⏸ Pause";
+    if (!paused) fetchData();
+  });
+
+  // ── Boot ─────────────────────────────────────────────────────────────
+  initCharts();
+  fetchData();
+  scheduleRefresh();
+})();
+</script>
+</body>
+</html>

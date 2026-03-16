@@ -1,0 +1,8 @@
+numpy
+torch
+matplotlib
+scikit-learn
+flask
+caproto
+requests
+tqdm
