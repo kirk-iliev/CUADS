@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -104,7 +105,11 @@ def fetch_day(date_str: str, pv_names: list[str], context_hours: float = 24.0):
     """
     from utils.daq import get_pv
 
-    day_start = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+
+    # Force the query to use local Berkeley midnight
+    day_start = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ)
     day_end = day_start + timedelta(days=1)
     fetch_start = day_start - timedelta(hours=context_hours)
 
@@ -209,15 +214,19 @@ def run_inference(
 
     print(f"Running inference: {n_windows:,} windows...")
 
-    # ─── MASKING LOGIC ────────────────────────────────────────────────
-    # 1. Create a copy and treat anything < 200V as Machine Off (NaN)
+    # ─── THE NEW HLV BRIDGE LOGIC ────────────────────────────────────────────
+
+    # 1. Mask out the trips (< 200V) with NaNs
     X_masked = X.copy()
     X_masked[X_masked < 200.0] = np.nan
 
-    # 2. Normalise: Use nan_to_num(nan=norm_mean) so that 'Off' periods
-    # look like a perfect average signal (0.0 after normalization)
-    # rather than an extreme -462.0 outlier.
-    X_norm = ((np.nan_to_num(X_masked, nan=norm_mean) - norm_mean) / norm_std).astype(np.float32)
+    # 2. Forward Fill: Replace the NaNs with the LAST KNOWN GOOD VOLTAGE.
+    # We use bfill() at the end just in case the day *started* with a trip.
+    df = pd.DataFrame(X_masked)
+    X_filled = df.ffill().bfill().values.astype(np.float32)
+
+    # 3. Normalise the filled, continuous data
+    X_norm = ((X_filled - norm_mean) / norm_std).astype(np.float32)
     # ─────────────────────────────────────────────────────────────────────────
 
     if noise_std > 0.0:
@@ -225,12 +234,6 @@ def run_inference(
 
     # Build all windows
     idx = np.arange(n_windows)[:, None] + np.arange(seq_len)[None, :]
-
-    # ─── IDENTIFY POLLUTED WINDOWS ───────────────────────────────────────────
-    # Check the raw MASKED data to see if any point in a 4-hour window was 'Off'
-    has_trip_in_window = np.any(np.isnan(X_masked[idx]), axis=(1, 2))
-    # ─────────────────────────────────────────────────────────────────────────
-
     seqs = X_norm[idx].copy()
 
     # Median Baseline Fix
@@ -241,10 +244,19 @@ def run_inference(
     result = compute_anomaly_scores(model, seqs, device=device)
     scores = np.array(result["scores"], dtype=np.float64)
 
-    # ─── CLEAN THE OUTPUT ─────────────────────────────────────────────────────
-    # If a window overlapped with the machine being off, the score is invalid.
-    # Set it to NaN so it doesn't appear on the plot.
-    scores[has_trip_in_window] = np.nan
+    # ─── EXACT MASKING (NO SHADOWS) ──────────────────────────────────────────
+    # Instead of checking the whole window, ONLY check the very last step.
+    # If the machine is OFF at this exact minute, hide the score.
+    current_minute_idx = seq_len - 1 + np.arange(n_windows)
+    is_currently_off = np.any(X[current_minute_idx] < 200.0, axis=1)
+
+    # Create a mask that includes the 'off' time PLUS 10 minutes after turning on
+    hide_score_mask = is_currently_off.copy()
+    recovery_minutes = 10
+    for i in range(1, recovery_minutes + 1):
+        hide_score_mask[i:] |= is_currently_off[:-i]
+
+    scores[hide_score_mask] = np.nan
     # ─────────────────────────────────────────────────────────────────────────
 
     t_center = t_sec[seq_len - 1 : seq_len - 1 + n_windows]
@@ -271,9 +283,12 @@ def plot_results(
     import matplotlib.dates as mdates
     from matplotlib.gridspec import GridSpec
 
-    # Convert epoch seconds → datetime objects for x-axis
-    dt_scores = [datetime.fromtimestamp(t, tz=timezone.utc) for t in t_center]
-    dt_raw = [datetime.fromtimestamp(t, tz=timezone.utc) for t in t_raw]
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+
+    # Convert epoch seconds directly to local Pacific Time datetimes for the X-axis
+    dt_scores = [datetime.fromtimestamp(t, tz=LOCAL_TZ) for t in t_center]
+    dt_raw = [datetime.fromtimestamp(t, tz=LOCAL_TZ) for t in t_raw]
 
     colors_pv = ["#42a5f5", "#ff7043", "#66bb6a", "#ffa726"]
 
@@ -342,7 +357,8 @@ def plot_results(
         for s in sc_vals
     ]
     ax_sc.scatter(sc_times, sc_vals, c=point_colors, s=4, zorder=3, linewidths=0)
-    ax_sc.plot(sc_times, sc_vals, color="#4fc3f7", lw=0.7, alpha=0.5, zorder=2)
+    # Let Matplotlib see the NaNs so it breaks the line and creates a clean visual gap
+    ax_sc.plot(dt_scores, scores, color="#4fc3f7", lw=0.7, alpha=0.5, zorder=2)
 
     noise_label = f"  |  noise σ={noise_std}" if noise_std > 0.0 else ""
     if step_sec < 60:
@@ -359,7 +375,7 @@ def plot_results(
         pad=6,
     )
     ax_sc.set_ylabel("Anomaly Score", color="#aaa", fontsize=10)
-    ax_sc.set_xlabel("Time (UTC)", color="#aaa", fontsize=10)
+    ax_sc.set_xlabel("Time (PST/PDT)", color="#aaa", fontsize=10)
     ax_sc.legend(
         loc="upper right",
         fontsize=9,

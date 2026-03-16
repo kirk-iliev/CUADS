@@ -29,6 +29,7 @@ Usage::
 """
 
 import logging
+import math
 import queue
 import signal
 import sys
@@ -41,6 +42,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import numpy as np
+import pandas as pd
 
 from utils.daq import get_pv, _merge_archiver_responses
 from models.oneclass_gru import PV_NAMES, load_model, compute_anomaly_scores
@@ -299,8 +301,20 @@ def _inference_loop(
             has_full_window = True
 
         try:
-            # Normalize using training stats
-            X_norm = ((X - norm_mean) / norm_std).astype(np.float32)
+            # ─── MASKING LOGIC (matches analyze_day.py) ──────────────────────
+            # 1. Treat anything < 200V as Machine Off (NaN)
+            X_masked = X.copy()
+            X_masked[X_masked < 200.0] = np.nan
+
+            # 2. Forward-fill NaNs with last known good voltage,
+            #    then back-fill any remaining NaNs at the start.
+            #    (analyze_day.py uses the same ffill/bfill strategy)
+            df = pd.DataFrame(X_masked)
+            X_filled = df.ffill().bfill().values.astype(np.float32)
+
+            # 3. Normalise the filled, continuous data
+            X_norm = ((X_filled - norm_mean) / norm_std).astype(np.float32)
+            # ─────────────────────────────────────────────────────────────────
 
             # Optional Gaussian noise injection (for model stress-testing)
             if noise_std > 0.0:
@@ -308,10 +322,10 @@ def _inference_loop(
 
             # Build a single sequence from the last SEQ_LEN (or fewer) steps
             window = min(n_steps, SEQ_LEN)
-            seq = X_norm[-window:][np.newaxis, :, :].copy()  # added .copy()
+            seq = X_norm[-window:][np.newaxis, :, :].copy()
 
-            # --- THE FIX: Sequence-Relative Normalization ---
-            # Calculate the baseline using the median of up to the first 10 minutes
+            # --- Median Baseline Fix (matches analyze_day.py) ---
+            # Calculate the baseline using the median of up to the first 10 steps
             baseline = np.median(seq[:, :min(10, window), :], axis=1, keepdims=True)
 
             # Subtract the baseline so the live sequence always starts around 0.0
@@ -326,6 +340,23 @@ def _inference_loop(
 
             result = compute_anomaly_scores(model, seq, device=device)
 
+            # ─── MACHINE-OFF MASKING + RECOVERY (matches analyze_day.py) ─────
+            # Check if the machine is currently OFF at the very last step.
+            # If so, or if it was off within the last 10 steps (recovery
+            # window), suppress the score to avoid false positives during
+            # power transitions.
+            recovery_steps = 10
+            tail_len = min(recovery_steps + 1, n_steps)
+            tail_raw = X[-tail_len:]  # last N rows of *raw* (unmasked) data
+            is_off_in_tail = np.any(tail_raw < 200.0, axis=1)  # per-step
+
+            if np.any(is_off_in_tail):
+                # Machine was off at some point in the recent window —
+                # suppress the score
+                result["scores"][0] = float('nan')
+                log.debug("Score suppressed: machine off or in recovery")
+            # ─────────────────────────────────────────────────────────────────
+
             now_utc = datetime.now(tz=timezone.utc)
             # Capture current raw PV values (last row of aligned data).
             # Replace NaN/Inf with None so they serialise as JSON null instead
@@ -337,17 +368,22 @@ def _inference_loop(
 
             # Classify score against calibrated thresholds
             score_val = result["scores"][0]
-            if score_val > threshold_anomaly:
+            if math.isnan(score_val):
+                severity = "suppressed"
+            elif score_val > threshold_anomaly:
                 severity = "anomaly"
             elif score_val > threshold_warning:
                 severity = "warning"
             else:
                 severity = "normal"
 
+            # Serialise NaN as None for JSON compatibility
+            score_json = None if math.isnan(score_val) else score_val
+
             record = {
                 "timestamp": now_utc.isoformat(),
                 "epoch_sec": now_utc.timestamp(),
-                "anomaly_score": score_val,
+                "anomaly_score": score_json,
                 "max_score": result["max"],
                 "mean_score": result["mean"],
                 "severity": severity,
@@ -359,10 +395,16 @@ def _inference_loop(
                 "noise_std": noise_std if noise_std > 0.0 else None,
             }
             writer.put(record)
-            log.info(
-                "Score: %.4f  (steps=%d/%d, full=%s)",
-                record["anomaly_score"], n_steps, SEQ_LEN, has_full_window,
-            )
+            if score_json is not None:
+                log.info(
+                    "Score: %.4f  (steps=%d/%d, full=%s)",
+                    score_val, n_steps, SEQ_LEN, has_full_window,
+                )
+            else:
+                log.info(
+                    "Score: suppressed (machine off/recovery)  (steps=%d/%d)",
+                    n_steps, SEQ_LEN,
+                )
 
         except Exception:
             log.exception("Inference error")
@@ -398,6 +440,12 @@ def main():
     )
     args = parser.parse_args()
 
+    # ── Load model first (to get grid parameters for bootstrap if needed) ──
+    log.info("Loading model from %s", args.model)
+    model, meta = load_model(args.model, device=args.device)
+    model_step_sec = float(meta.get("step_sec", STEP_SEC))
+    model_seq_len = meta.get("seq_len", SEQ_LEN)
+
     # ── Load or bootstrap context ─────────────────────────────────────────
     if CONTEXT_FILE.exists():
         log.info("Loading context from %s", CONTEXT_FILE)
@@ -409,8 +457,18 @@ def main():
         )
         _set_context(ctx)
     elif args.auto_bootstrap:
-        log.info("No context file — bootstrapping %dh from archiver …", CONTEXT_HOURS)
-        ctx = fetch_context(hours=CONTEXT_HOURS)
+        log.info(
+            "No context file — bootstrapping from archiver …"
+        )
+        log.info(
+            "  Using model grid: step_sec=%.1fs, seq_len=%d",
+            model_step_sec, model_seq_len,
+        )
+        ctx = fetch_context(
+            hours=CONTEXT_HOURS,
+            step_sec=model_step_sec,
+            seq_len=model_seq_len,
+        )
         save_context(ctx)
         _set_context(ctx)
     else:
@@ -421,10 +479,6 @@ def main():
             CONTEXT_FILE,
         )
         sys.exit(1)
-
-    # ── Load model ────────────────────────────────────────────────────────
-    log.info("Loading model from %s", args.model)
-    model, meta = load_model(args.model, device=args.device)
 
     # Load calibrated thresholds from checkpoint (saved by train_oneclass_llrf.py).
     threshold_warning = float(meta.get("threshold_warning", 0.5))

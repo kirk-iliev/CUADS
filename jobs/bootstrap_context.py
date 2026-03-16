@@ -22,7 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import numpy as np
 
 from utils.daq import get_pv, _merge_archiver_responses
-from models.oneclass_gru import PV_NAMES, load_model
+from models.oneclass_gru import PV_NAMES, load_model, compute_anomaly_scores
 from jobs.streaming_config import (
     MODEL_PATH,
     CONTEXT_FILE,
@@ -52,14 +52,26 @@ def _parse_archiver_points(data):
     return t_sec[order], vals[order]
 
 
-def fetch_context(hours: int = CONTEXT_HOURS, pv_names=None) -> dict:
+def fetch_context(hours: int = CONTEXT_HOURS, pv_names=None, step_sec: float = STEP_SEC, seq_len: int = SEQ_LEN) -> dict:
     """
-    Fetch ``hours`` of data from the archiver and align to an hourly grid.
+    Fetch ``hours`` of data from the archiver and align to a time grid.
+
+    Parameters
+    ----------
+    hours : int
+        Hours of data to fetch from archiver.
+    pv_names : list, optional
+        PV names to fetch; defaults to PV_NAMES.
+    step_sec : float
+        Time-grid resolution in seconds (e.g. 3600 for hourly, 60 for 1-minute).
+        Should match the model's trained step_sec.
+    seq_len : int
+        Sequence length in timesteps. Context will be trimmed to this length.
 
     Returns
     -------
     dict with keys ``t_sec``, ``X``, ``pv_names``, ``last_update``.
-    ``X`` has shape (N, n_pvs) where N <= ``hours``.
+    ``X`` has shape (N, n_pvs) where N <= ``seq_len``.
     """
     if pv_names is None:
         pv_names = list(PV_NAMES)
@@ -95,10 +107,10 @@ def fetch_context(hours: int = CONTEXT_HOURS, pv_names=None) -> dict:
     if not series:
         raise RuntimeError("No PV data returned from archiver — cannot bootstrap context")
 
-    # Align to hourly grid (same logic as build_aligned_matrix)
+    # Align to time grid with the specified resolution
     t_all = np.concatenate([s[0] for s in series.values()])
     t_min, t_max = t_all.min(), t_all.max()
-    grid = np.arange(t_min, t_max, STEP_SEC)
+    grid = np.arange(t_min, t_max, step_sec)
     n_pvs = len(pv_names)
     X = np.full((len(grid), n_pvs), np.nan, dtype=np.float64)
 
@@ -161,10 +173,23 @@ def main():
         "--hours", type=int, default=CONTEXT_HOURS,
         help=f"Hours of data to fetch (default: {CONTEXT_HOURS})",
     )
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=MODEL_PATH,
+        help=f"Path to model checkpoint (default: {MODEL_PATH})",
+    )
     args = parser.parse_args()
 
+    # Load model to extract step_sec and seq_len from its metadata
+    print(f"Loading model from {args.model} …")
+    model, meta = load_model(args.model, device="cpu")
+    step_sec = float(meta.get("step_sec", STEP_SEC))
+    seq_len = meta.get("seq_len", SEQ_LEN)
+
     print(f"Bootstrapping {args.hours}h context from archiver …")
-    ctx = fetch_context(hours=args.hours)
+    print(f"  Using model grid: step_sec={step_sec}s, seq_len={seq_len}")
+    ctx = fetch_context(hours=args.hours, step_sec=step_sec, seq_len=seq_len)
     save_context(ctx)
     print("Done.")
 
