@@ -32,6 +32,8 @@ from jobs.streaming_config import (
     CONTEXT_FILE,
     DASHBOARD_HOST,
     DASHBOARD_PORT,
+    SEQ_LEN,
+    STEP_SEC,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
@@ -117,6 +119,9 @@ def api_status():
         "context_exists": CONTEXT_FILE.exists(),
         "context_age_sec": None,
         "context_steps": None,
+        "seq_len": SEQ_LEN,
+        "step_sec": STEP_SEC,
+        "context_hours": round(SEQ_LEN * STEP_SEC / 3600, 1),
         "results_dir": str(RESULTS_DIR),
         "current_file": None,
         "index": None,

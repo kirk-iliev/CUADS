@@ -91,22 +91,193 @@ def _set_context(ctx: dict):
         _context = ctx
 
 
+# ── Historical data loader (for replay mode) ──────────────────────────────────
+
+def _load_replay_data(replay_date_str: str) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """
+    Load a full day of historical PV data for replay.
+
+    Strategy:
+      1. Try local JSON files (fast, offline). These are the pre-downloaded
+         golden week / LLRF_1min files. If the requested date falls inside
+         one of them, use that data.
+      2. Fall back to fetching from the EPICS archiver (requires tunnel).
+
+    Returns {pv_name: (t_sec, values)} dict covering the requested calendar day
+    (local Pacific time, same convention as analyze_day.py).
+    """
+    from models.oneclass_gru import load_pv_json, pv_to_filename
+    from zoneinfo import ZoneInfo
+    from jobs.bootstrap_context import _parse_archiver_points as _parse_pts
+
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+    day_start_local = datetime.strptime(replay_date_str, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ)
+    day_end_local = day_start_local + timedelta(days=1)
+    day_start_ts = day_start_local.timestamp()
+    day_end_ts = day_end_local.timestamp()
+
+    # ── 1. Try local JSON files first ────────────────────────────────────────
+    data_dirs = [
+        Path(__file__).resolve().parent.parent / "data" / "LLRF_1min",
+        Path(__file__).resolve().parent.parent / "data" / "LLRF_Golden_Week",
+        Path(__file__).resolve().parent.parent / "data" / "LLRF",
+    ]
+    series = {}
+    for pv_name in PV_NAMES:
+        for data_dir in data_dirs:
+            fp = data_dir / f"{pv_to_filename(pv_name)}.json"
+            if not fp.exists():
+                continue
+            try:
+                t_sec, vals = load_pv_json(fp)
+                mask = (t_sec >= day_start_ts) & (t_sec < day_end_ts)
+                if mask.sum() > 0:
+                    series[pv_name] = (t_sec[mask], vals[mask])
+                    log.info(
+                        "Replay: loaded %s from local file %s (%d points)",
+                        pv_name, fp.name, mask.sum(),
+                    )
+                    break
+            except Exception as e:
+                log.warning("Failed to read local file %s: %s", fp, e)
+
+    if len(series) == len(PV_NAMES):
+        return series
+
+    # ── 2. Fetch missing PVs from archiver ───────────────────────────────────
+    missing = [pv for pv in PV_NAMES if pv not in series]
+    log.info(
+        "Replay: fetching %d PV(s) from archiver for %s (local files didn't cover this date)",
+        len(missing), replay_date_str,
+    )
+
+    start_dt = day_start_local.astimezone(timezone.utc)
+    end_dt = day_end_local.astimezone(timezone.utc)
+
+    for pv_name in missing:
+        log.info("  Fetching %s from archiver [%s → %s] …", pv_name, start_dt.isoformat(), end_dt.isoformat())
+        chunk_hours = 6
+        t_cursor = start_dt
+        responses = []
+        while t_cursor < end_dt:
+            c_end = min(t_cursor + timedelta(hours=chunk_hours), end_dt)
+            data, status = get_pv(pv_name, start=t_cursor, end=c_end, verbose=False)
+            if status != 200:
+                log.warning("    Archiver HTTP %d at %s", status, t_cursor.isoformat())
+            elif data:
+                responses.append(data)
+            t_cursor = c_end
+
+        if not responses:
+            raise RuntimeError(
+                f"No archiver data for {pv_name} on {replay_date_str}. "
+                f"Is the tunnel running? (see tunnel.sh)"
+            )
+
+        from utils.daq import _merge_archiver_responses
+        merged = _merge_archiver_responses(responses)
+        t_sec, vals = _parse_pts(merged)
+        mask = (t_sec >= day_start_ts) & (t_sec < day_end_ts)
+        if mask.sum() == 0:
+            raise RuntimeError(
+                f"Archiver returned data for {pv_name} but none fell within {replay_date_str}."
+            )
+        series[pv_name] = (t_sec[mask], vals[mask])
+        log.info("  ✓ %s: %d points from archiver", pv_name, mask.sum())
+
+    return series
+
+
 # ── Collector thread ──────────────────────────────────────────────────────────
 
-def _collector_loop(stop_event: threading.Event, inference_queue: queue.Queue):
+def _collector_loop(
+    stop_event: threading.Event,
+    inference_queue: queue.Queue,
+    replay_series: dict | None = None,
+):
     """
     Periodically query the archiver and push new data into the rolling context.
     When the context changes, enqueue an inference request.
+
+    If replay_series is provided, iterate through it instead of querying archiver.
     """
     last_context_save = time.monotonic()
 
+    # ── REPLAY MODE ───────────────────────────────────────────────────────────
+    if replay_series:
+        # Build a single aligned grid from the replay data
+        all_t = np.concatenate([v[0] for v in replay_series.values()])
+        replay_t_min = all_t.min()
+        replay_t_max = all_t.max()
+        replay_grid = np.arange(replay_t_min, replay_t_max, STEP_SEC)
+
+        n_pvs = len(PV_NAMES)
+        replay_X = np.full((len(replay_grid), n_pvs), np.nan, dtype=np.float32)
+        for col, pv_name in enumerate(PV_NAMES):
+            if pv_name in replay_series:
+                t_raw, v_raw = replay_series[pv_name]
+                idx = np.searchsorted(t_raw, replay_grid, side="right") - 1
+                idx = np.clip(idx, 0, len(t_raw) - 1)
+                replay_X[:, col] = v_raw[idx]
+
+        # Combine bootstrap context (pre-warm) + replay day into one timeline
+        boot_ctx = _get_context()
+        if boot_ctx is not None and len(boot_ctx["t_sec"]) > 0:
+            combined_t = np.concatenate([boot_ctx["t_sec"], replay_grid])
+            combined_X = np.concatenate([boot_ctx["X"], replay_X])
+            pv_names = boot_ctx["pv_names"]
+            boot_steps = len(boot_ctx["t_sec"])
+        else:
+            combined_t = replay_grid
+            combined_X = replay_X
+            pv_names = PV_NAMES
+            boot_steps = 0
+
+        log.info(
+            "REPLAY: %d bootstrap steps + %d replay steps = %d total, "
+            "advancing at 1 step per %ds wall-clock",
+            boot_steps, len(replay_grid), len(combined_t), COLLECTION_INTERVAL_SEC,
+        )
+
+        # Start cursor at end of bootstrap data so the first window is fully warmed
+        cursor = boot_steps
+
+        while not stop_event.is_set() and cursor <= len(combined_t):
+            cycle_start = time.monotonic()
+
+            # Sliding window: last SEQ_LEN steps up to (not including) cursor
+            w_start = max(0, cursor - SEQ_LEN)
+            window_t = combined_t[w_start:cursor]
+            window_X = combined_X[w_start:cursor]
+
+            _set_context({
+                "t_sec": window_t,
+                "X": window_X.astype(np.float32),
+                "pv_names": pv_names,
+                "last_update": float(combined_t[cursor - 1]) if cursor > 0 else 0.0,
+            })
+
+            try:
+                inference_queue.put_nowait(True)
+            except queue.Full:
+                pass
+
+            cursor += 1
+
+            elapsed = time.monotonic() - cycle_start
+            stop_event.wait(max(0, COLLECTION_INTERVAL_SEC - elapsed))
+
+        log.info("Replay finished (%d steps played)", len(replay_grid))
+        stop_event.set()  # Signal other threads to shut down cleanly
+        return
+
+    # ── LIVE MODE ─────────────────────────────────────────────────────────────
     while not stop_event.is_set():
         cycle_start = time.monotonic()
         try:
             now = datetime.now(tz=timezone.utc)
             query_start = now - timedelta(seconds=ARCHIVER_QUERY_WINDOW_SEC)
 
-            # Fetch fresh points for each PV
             new_series: dict[str, tuple[np.ndarray, np.ndarray]] = {}
             for pv_name in PV_NAMES:
                 data, status = get_pv(pv_name, start=query_start, end=now, verbose=False)
@@ -120,8 +291,6 @@ def _collector_loop(stop_event: threading.Event, inference_queue: queue.Queue):
                 log.debug("Collector: no new data this cycle")
             else:
                 _merge_into_context(new_series)
-
-                # Trigger inference
                 try:
                     inference_queue.put_nowait(True)
                 except queue.Full:
@@ -141,10 +310,8 @@ def _collector_loop(stop_event: threading.Event, inference_queue: queue.Queue):
         except Exception:
             log.exception("Collector cycle error")
 
-        # Sleep for remainder of interval
         elapsed = time.monotonic() - cycle_start
-        sleep_time = max(0, COLLECTION_INTERVAL_SEC - elapsed)
-        stop_event.wait(sleep_time)
+        stop_event.wait(max(0, COLLECTION_INTERVAL_SEC - elapsed))
 
     log.info("Collector thread exiting")
 
@@ -324,7 +491,6 @@ def _inference_loop(
             window = min(n_steps, SEQ_LEN)
             seq = X_norm[-window:][np.newaxis, :, :].copy()
 
-            # --- Median Baseline Fix (matches analyze_day.py) ---
             # Calculate the baseline using the median of up to the first 10 steps
             baseline = np.median(seq[:, :min(10, window), :], axis=1, keepdims=True)
 
@@ -340,7 +506,7 @@ def _inference_loop(
 
             result = compute_anomaly_scores(model, seq, device=device)
 
-            # ─── MACHINE-OFF MASKING + RECOVERY (matches analyze_day.py) ─────
+            # ─── MACHINE-OFF MASKING + RECOVERY ─────
             # Check if the machine is currently OFF at the very last step.
             # If so, or if it was off within the last 10 steps (recovery
             # window), suppress the score to avoid false positives during
@@ -424,6 +590,14 @@ def main():
     )
     parser.add_argument("--device", default="cpu", help="Inference device (default: cpu)")
     parser.add_argument(
+        "--replay-date",
+        type=str,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Replay historical data from this date instead of querying live archiver "
+             "(useful for demos during maintenance). E.g. --replay-date 2026-03-10",
+    )
+    parser.add_argument(
         "--noise-std",
         type=float,
         default=0.0,
@@ -450,6 +624,14 @@ def main():
     if CONTEXT_FILE.exists():
         log.info("Loading context from %s", CONTEXT_FILE)
         ctx = load_context(CONTEXT_FILE)
+        # Trim to current SEQ_LEN in case the file was created with a different config
+        if ctx["X"].shape[0] > model_seq_len:
+            log.info(
+                "  Context has %d steps but model seq_len=%d — trimming to last %d",
+                ctx["X"].shape[0], model_seq_len, model_seq_len,
+            )
+            ctx["t_sec"] = ctx["t_sec"][-model_seq_len:]
+            ctx["X"] = ctx["X"][-model_seq_len:]
         age_h = (datetime.now(tz=timezone.utc).timestamp() - ctx["last_update"]) / 3600
         log.info(
             "  Context: %d steps, last updated %.1fh ago",
@@ -498,6 +680,13 @@ def main():
         threshold_warning, threshold_anomaly,
     )
 
+    # ── Load replay data if requested ─────────────────────────────────────
+    replay_series = None
+    if args.replay_date:
+        log.info("Loading historical data for replay: %s", args.replay_date)
+        replay_series = _load_replay_data(args.replay_date)
+        log.info("Replay data loaded ✓")
+
     # ── Start worker threads ──────────────────────────────────────────────
     stop_event = threading.Event()
     inference_queue: queue.Queue = queue.Queue(maxsize=10)
@@ -507,7 +696,7 @@ def main():
 
     collector_thread = threading.Thread(
         target=_collector_loop,
-        args=(stop_event, inference_queue),
+        args=(stop_event, inference_queue, replay_series),
         name="collector",
         daemon=True,
     )
@@ -522,10 +711,16 @@ def main():
     collector_thread.start()
     inference_thread.start()
 
-    log.info(
-        "Daemon running — collecting every %ds, results → %s",
-        COLLECTION_INTERVAL_SEC, STREAMING_DIR / "results",
-    )
+    if args.replay_date:
+        log.info(
+            "REPLAY MODE: iterating through %s at %ds cadence",
+            args.replay_date, COLLECTION_INTERVAL_SEC,
+        )
+    else:
+        log.info(
+            "Daemon running — collecting every %ds, results → %s",
+            COLLECTION_INTERVAL_SEC, STREAMING_DIR / "results",
+        )
 
     # ── Graceful shutdown on SIGINT / SIGTERM ─────────────────────────────
     def _shutdown(signum, frame):

@@ -162,7 +162,7 @@
     <div class="card">
       <div class="label">Context Window</div>
       <div class="value" id="contextSteps">—</div>
-      <div class="sub" id="contextSub">of 24 hours</div>
+      <div class="sub" id="contextSub">of — hours</div>
     </div>
   </div>
 
@@ -226,6 +226,7 @@
   let refreshTimer = null;
   let scoreChart = null;
   let signalChart = null;
+  let status = { seq_len: 120, context_hours: 2.0 };  // updated on boot from /api/status
   const colors = ["#ff7043", "#66bb6a", "#42a5f5", "#ffa726"];
 
   const $ = (sel) => document.querySelector(sel);
@@ -344,7 +345,10 @@
     }
 
     $("#contextSteps").textContent = latest.context_steps ?? "—";
-    const ctxClass = (latest.context_steps ?? 0) >= 24 ? "normal" : "warning";
+    const seqLen = status.seq_len ?? 240;
+    const contextHours = status.context_hours ?? "?";
+    $("#contextSub").textContent = `of ${contextHours} hours (${seqLen} steps)`;
+    const ctxClass = (latest.context_steps ?? 0) >= seqLen ? "normal" : "warning";
     $("#contextSteps").className = "value " + ctxClass;
 
     // Anomaly score chart
@@ -384,7 +388,7 @@
         <td>${r.timestamp ? new Date(r.timestamp).toLocaleString() : "—"}</td>
         <td class="score" style="color:var(--${cls === "normal" ? "green" : cls === "warning" ? "yellow" : "red"})">${r.anomaly_score != null ? r.anomaly_score.toFixed(4) : "—"}</td>
         <td>${r.has_full_window ? "✓" : "partial"}</td>
-        <td>${r.context_steps ?? "—"}/24</td>
+        <td>${r.context_steps ?? "—"}/${seqLen}</td>
       </tr>`;
     }).join("");
 
@@ -432,6 +436,8 @@
 
   // ── Boot ─────────────────────────────────────────────────────────────
   initCharts();
+  // Fetch model/config params once on load so updateUI has correct seq_len/context_hours
+  fetch("/api/status").then(r => r.json()).then(s => { status = s; }).catch(() => {});
   fetchData();
   scheduleRefresh();
 })();

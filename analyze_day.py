@@ -26,7 +26,7 @@ for the streaming daemon.
 
 import argparse
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -82,11 +82,6 @@ def parse_args():
         default=None,
         metavar="VAL",
         help="Override anomaly threshold from checkpoint (e.g. 0.10)",
-    )
-    p.add_argument(
-        "--week",
-        action="store_true",
-        help="Visualize a full week (±3 days from --date) instead of single day",
     )
     return p.parse_args()
 
@@ -286,6 +281,10 @@ def plot_results(
     from zoneinfo import ZoneInfo
     LOCAL_TZ = ZoneInfo("America/Los_Angeles")
 
+    # Compute exact midnight boundaries for the requested day in Pacific Time
+    day_start_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ)
+    day_end_dt   = day_start_dt + timedelta(days=1)
+
     # Convert epoch seconds directly to local Pacific Time datetimes for the X-axis
     dt_scores = [datetime.fromtimestamp(t, tz=LOCAL_TZ) for t in t_center]
     dt_raw = [datetime.fromtimestamp(t, tz=LOCAL_TZ) for t in t_raw]
@@ -391,8 +390,12 @@ def plot_results(
         ax.spines[:].set_color("#2a2d3e")
         for label in ax.get_xticklabels() + ax.get_yticklabels():
             label.set_color("#888")
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
-        ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+        # Pin x-axis to exactly midnight → midnight in Pacific Time
+        ax.set_xlim(day_start_dt, day_end_dt)
+        # tz=LOCAL_TZ ensures tick labels are rendered in Pacific Time, not the
+        # machine's local timezone (which would shift labels if the server runs in UTC)
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=LOCAL_TZ))
+        ax.xaxis.set_major_locator(mdates.HourLocator(byhour=range(0, 24, 3), tz=LOCAL_TZ))
         plt.setp(ax.xaxis.get_majorticklabels(), rotation=30, ha="right")
 
     fig.suptitle(
@@ -452,17 +455,10 @@ def main():
         f"threshold_anomaly={threshold_anomaly:.4f}"
     )
 
-    # ── Check if week mode or single day ──────────────────────────────────
-    if args.week:
-        _main_week_mode(
-            args, model, meta, pv_names, step_sec, seq_len,
-            threshold_warning, threshold_anomaly
-        )
-    else:
-        _main_single_day_mode(
-            args, model, meta, pv_names, step_sec, seq_len,
-            threshold_warning, threshold_anomaly
-        )
+    _main_single_day_mode(
+        args, model, meta, pv_names, step_sec, seq_len,
+        threshold_warning, threshold_anomaly
+    )
 
 
 def _main_single_day_mode(
@@ -530,95 +526,6 @@ def _main_single_day_mode(
         threshold_anomaly=threshold_anomaly,
     )
 
-
-def _main_week_mode(
-    args, model, meta, pv_names, step_sec, seq_len,
-    threshold_warning, threshold_anomaly
-):
-    """Week-long analysis and multi-day plotting."""
-    from plot_week_helper import plot_week_results
-
-    # Parse center date
-    center_date = datetime.strptime(args.date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    start_date = center_date - timedelta(days=3)
-
-    print(f"\nWeek mode: analyzing {start_date.strftime('%Y-%m-%d')} → {(center_date + timedelta(days=3)).strftime('%Y-%m-%d')}")
-    print(f"(center date: {args.date})\n")
-
-    context_hours = seq_len * step_sec / 3600.0
-    week_data = []
-
-    for day_offset in range(7):
-        current_date = start_date + timedelta(days=day_offset)
-        day_str = current_date.strftime("%Y-%m-%d")
-        day_end = current_date + timedelta(days=1)
-
-        print(f"  {day_str}...", end=" ", flush=True)
-
-        try:
-            # Fetch data
-            series, fetch_start, day_start_tz, day_end_tz = fetch_day(
-                day_str, pv_names, context_hours=context_hours
-            )
-
-            if not series:
-                print("✗ no data")
-                week_data.append({"date_str": day_str, "status": "NO_DATA"})
-                continue
-
-            # Align
-            X_full, t_full = align_to_grid(series, pv_names, fetch_start, day_end_tz, step_sec)
-            X_raw, t_raw = align_to_grid(series, pv_names, day_start_tz, day_end_tz, step_sec)
-
-            # Infer
-            scores_all, t_center_all = run_inference(
-                X_full, t_full, model, meta,
-                step_sec=step_sec,
-                device=args.device,
-            )
-
-            # Filter to target day
-            day_mask = (t_center_all >= day_start_tz.timestamp()) & (t_center_all < day_end_tz.timestamp())
-            scores = scores_all[day_mask]
-            t_center = t_center_all[day_mask]
-
-            valid = np.isfinite(scores)
-            if valid.sum() == 0:
-                print("✗ no scores")
-                week_data.append({"date_str": day_str, "status": "NO_SCORES"})
-                continue
-
-            print(f"✓")
-            week_data.append({
-                "date_str": day_str,
-                "status": "OK",
-                "scores": scores,
-                "t_center": t_center,
-                "X_raw": X_raw,
-                "t_raw": t_raw,
-                "pv_names": pv_names,
-            })
-
-        except KeyboardInterrupt:
-            break
-        except Exception as e:
-            print(f"✗ {type(e).__name__}")
-            week_data.append({"date_str": day_str, "status": f"ERROR"})
-
-    print()
-
-    # Generate week plot
-    out_file = args.out
-    if out_file is None:
-        out_file = Path(f"llrf_week_{args.date}.png")
-
-    plot_week_results(
-        week_data,
-        args.date,
-        threshold_warning=threshold_warning,
-        threshold_anomaly=threshold_anomaly,
-        out_path=out_file,
-    )
 
 
 if __name__ == "__main__":

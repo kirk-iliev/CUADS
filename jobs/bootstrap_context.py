@@ -52,14 +52,14 @@ def _parse_archiver_points(data):
     return t_sec[order], vals[order]
 
 
-def fetch_context(hours: int = CONTEXT_HOURS, pv_names=None, step_sec: float = STEP_SEC, seq_len: int = SEQ_LEN) -> dict:
+def fetch_context(hours: int = CONTEXT_HOURS, pv_names=None, step_sec: float = STEP_SEC, seq_len: int = SEQ_LEN, start: datetime | None = None, end: datetime | None = None) -> dict:
     """
-    Fetch ``hours`` of data from the archiver and align to a time grid.
+    Fetch data from the archiver and align to a time grid.
 
     Parameters
     ----------
     hours : int
-        Hours of data to fetch from archiver.
+        Hours of data to fetch from archiver (used if start/end not provided).
     pv_names : list, optional
         PV names to fetch; defaults to PV_NAMES.
     step_sec : float
@@ -67,6 +67,10 @@ def fetch_context(hours: int = CONTEXT_HOURS, pv_names=None, step_sec: float = S
         Should match the model's trained step_sec.
     seq_len : int
         Sequence length in timesteps. Context will be trimmed to this length.
+    start : datetime, optional
+        Start time (UTC). If provided with end, overrides hours parameter.
+    end : datetime, optional
+        End time (UTC). If provided with start, overrides hours parameter.
 
     Returns
     -------
@@ -76,8 +80,15 @@ def fetch_context(hours: int = CONTEXT_HOURS, pv_names=None, step_sec: float = S
     if pv_names is None:
         pv_names = list(PV_NAMES)
 
-    end = datetime.now(tz=timezone.utc)
-    start = end - timedelta(hours=hours)
+    if start is None or end is None:
+        end = datetime.now(tz=timezone.utc)
+        start = end - timedelta(hours=hours)
+    else:
+        # Ensure timezone-aware
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
 
     # Fetch each PV in 6-hour chunks (archiver friendliness)
     series: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -168,10 +179,35 @@ def load_context(path: Path = CONTEXT_FILE) -> dict:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Bootstrap 24h context for streaming pipeline")
+    parser = argparse.ArgumentParser(description="Bootstrap context for streaming pipeline")
     parser.add_argument(
         "--hours", type=int, default=CONTEXT_HOURS,
-        help=f"Hours of data to fetch (default: {CONTEXT_HOURS})",
+        help=f"Hours of data to fetch from archiver (default: {CONTEXT_HOURS})",
+    )
+    parser.add_argument(
+        "--replay-date",
+        type=str,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Fetch 2 hours of data BEFORE this date as a pre-warm context for "
+             "--replay-date in streaming_job. E.g. --replay-date 2026-03-07 "
+             "fetches 2026-03-06 22:00 → 2026-03-07 00:00 UTC.",
+    )
+    parser.add_argument(
+        "--start",
+        type=str,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Explicit start datetime (UTC) for bootstrap. Overrides --hours. "
+             "E.g. --start 2026-03-07",
+    )
+    parser.add_argument(
+        "--end",
+        type=str,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Explicit end datetime (UTC) for bootstrap. Required with --start. "
+             "E.g. --end 2026-03-08",
     )
     parser.add_argument(
         "--model",
@@ -187,9 +223,29 @@ def main():
     step_sec = float(meta.get("step_sec", STEP_SEC))
     seq_len = meta.get("seq_len", SEQ_LEN)
 
-    print(f"Bootstrapping {args.hours}h context from archiver …")
+    # Determine start/end
+    start_dt = None
+    end_dt = None
+
+    if args.replay_date:
+        # Fetch exactly 2 hours before the replay day starts (UTC midnight of that date)
+        end_dt = datetime.strptime(args.replay_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        start_dt = end_dt - timedelta(hours=2)
+        print(
+            f"Bootstrapping 2-hour pre-context for replay date {args.replay_date} …\n"
+            f"  Fetching: {start_dt.isoformat()} → {end_dt.isoformat()} (UTC)"
+        )
+    elif args.start or args.end:
+        if not (args.start and args.end):
+            parser.error("--start and --end must both be provided together")
+        start_dt = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        end_dt = datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        print(f"Bootstrapping context from {args.start} to {args.end} (UTC) …")
+    else:
+        print(f"Bootstrapping {args.hours}h context from archiver (current time) …")
+
     print(f"  Using model grid: step_sec={step_sec}s, seq_len={seq_len}")
-    ctx = fetch_context(hours=args.hours, step_sec=step_sec, seq_len=seq_len)
+    ctx = fetch_context(hours=args.hours, step_sec=step_sec, seq_len=seq_len, start=start_dt, end=end_dt)
     save_context(ctx)
     print("Done.")
 
