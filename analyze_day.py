@@ -209,7 +209,7 @@ def run_inference(
 
     print(f"Running inference: {n_windows:,} windows...")
 
-    # ─── THE NEW HLV BRIDGE LOGIC ────────────────────────────────────────────
+    # ─── HLV BRIDGE LOGIC ────────────────────────────────────────────
 
     # 1. Mask out the trips (< 200V) with NaNs
     X_masked = X.copy()
@@ -239,7 +239,7 @@ def run_inference(
     result = compute_anomaly_scores(model, seqs, device=device)
     scores = np.array(result["scores"], dtype=np.float64)
 
-    # ─── EXACT MASKING (NO SHADOWS) ──────────────────────────────────────────
+    # ─── MASKING ──────────────────────────────────────────
     # Instead of checking the whole window, ONLY check the very last step.
     # If the machine is OFF at this exact minute, hide the score.
     current_minute_idx = seq_len - 1 + np.arange(n_windows)

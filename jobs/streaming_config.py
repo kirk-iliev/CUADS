@@ -11,7 +11,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-MODEL_PATH = PROJECT_ROOT / "data" / "LLRF_Golden_Week" / "results" / "llrf_1min_2hr_gru_golden.pt"
+MODEL_PATH = PROJECT_ROOT / "data" / "LLRF_Golden_Week" / "results" / "llrf_1min_2hr_gru.pt"
 
 STREAMING_DIR = PROJECT_ROOT / "data" / "streaming"
 CONTEXT_FILE = STREAMING_DIR / "context.npz"

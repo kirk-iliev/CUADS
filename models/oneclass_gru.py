@@ -1,8 +1,8 @@
 """
 Shared module: GRU One-Class model, data utilities, and inference engine.
 
-Used by both the training script (train_oneclass_llrf.py) and the
-automated inference job (jobs/inference_job.py).
+Used by the training script (train_oneclass_llrf.py), the streaming daemon
+(jobs/streaming_job.py), and offline analysis utilities.
 """
 
 import json
@@ -271,12 +271,20 @@ def train_model(
         for (batch,) in loader:
             z_list.append(model(batch.to(device)))
     center_init = torch.cat(z_list, dim=0).mean(dim=0)
-    # Guard: if the init center is very close to zero (can happen with random
-    # weights), perturb it slightly so gradients are non-degenerate.
+    # Guard: if the init center is very close to zero (can happen when
+    # sequence-relative normalisation produces near-zero inputs feeding a
+    # bias=False network), add a tiny per-dimension random perturbation so
+    # the center is not exactly at the origin and gradients are non-degenerate.
+    #
+    # IMPORTANT: Do NOT use a constant offset (e.g. + 0.1) here.  Adding 0.1
+    # to every latent dimension places the center at norm ≈ 0.1·√latent_dim
+    # (≈ 0.28 for latent_dim=8), which a bias-free network processing
+    # near-zero baseline-subtracted inputs can never reach.  Training then
+    # stalls with anomaly scores stuck at 0.2–0.3 instead of 0.003–0.005.
     if center_init.norm() < 0.01:
-        center_init = center_init + 0.1
+        center_init = center_init + torch.randn_like(center_init) * 0.001
     model.center.copy_(center_init)
-    print(f"  Center initialised (norm={center_init.norm().item():.4f})")
+    print(f"  Center initialised (norm={center_init.norm().item():.6f})")
 
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 

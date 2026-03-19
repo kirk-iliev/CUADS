@@ -191,6 +191,10 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
     parser.add_argument("--min-value", type=float, default=200.0, help="Drop rows where any PV value < this (default: 200)")
     parser.add_argument("--device", type=str, default="cpu", help="Device (cpu/cuda)")
+    parser.add_argument("--threshold-scale-warning", type=float, default=2.0,
+                        help="Warning threshold = max_train_score * this scale (default: 2.0)")
+    parser.add_argument("--threshold-scale-anomaly", type=float, default=3.5,
+                        help="Anomaly threshold = max_train_score * this scale (default: 3.5)")
     args = parser.parse_args()
 
     base = Path(__file__).resolve().parent
@@ -240,17 +244,20 @@ def main():
         "p99_9": float(np.percentile(train_scores, 99.9)),
         "max": float(train_scores.max()),
     }
-    # Thresholds: warning at p99.5 (very rare in training), anomaly at p99.9 (extremely rare).
-    # Using higher percentiles reduces false positives from normal operational noise.
-    threshold_warning = score_stats["p99_5"]
-    threshold_anomaly = score_stats["p99_9"]
+    # Thresholds: max_training_score * scale_factor.
+    # Anchoring to the training max gives explicit, tunable headroom above the
+    # worst clean sample — critical when training on ultra-clean data (e.g.
+    # golden week) where sigma is tiny and any operational jitter exceeds mean+kσ.
+    threshold_warning = score_stats["max"] * args.threshold_scale_warning
+    threshold_anomaly = score_stats["max"] * args.threshold_scale_anomaly
 
     print(f"\n  Training score distribution:")
     print(f"    mean={score_stats['mean']:.4f}  std={score_stats['std']:.4f}")
     print(f"    p50={score_stats['p50']:.4f}  p90={score_stats['p90']:.4f}")
     print(f"    p95={score_stats['p95']:.4f}  p99={score_stats['p99']:.4f}")
     print(f"    p99.5={score_stats['p99_5']:.4f}  p99.9={score_stats['p99_9']:.4f}  max={score_stats['max']:.4f}")
-    print(f"    → threshold_warning={threshold_warning:.4f}  threshold_anomaly={threshold_anomaly:.4f}")
+    print(f"    → threshold_warning={threshold_warning:.4f}  ({args.threshold_scale_warning}x max)  "
+          f"threshold_anomaly={threshold_anomaly:.4f}  ({args.threshold_scale_anomaly}x max)")
 
     # Save model
     torch.save({
