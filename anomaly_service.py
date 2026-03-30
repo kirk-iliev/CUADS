@@ -46,13 +46,20 @@ class AnomalyInstance(threading.Thread):
         self.name = config["instance_name"]
         self.pvs = config["pvs"]
         self.checkpoint = Path(config["checkpoint_path"])
-        
+
         self.i_cfg = config["inference"]
         self.interval = self.i_cfg.get("collection_interval_sec", 10)
         self.context_hours = self.i_cfg.get("context_hours", 2)
-        
+
         self.stop_event = threading.Event()
-        
+
+        # JSONL score log — one file per run, opened at bootstrap
+        run_ts = datetime.now(tz=LOCAL_TZ).strftime("%Y%m%d_%H%M%S")
+        scores_dir = PROJECT_ROOT / "data" / "anomaly_scores"
+        scores_dir.mkdir(parents=True, exist_ok=True)
+        self.score_log_path = scores_dir / f"{self.name}_{run_ts}.jsonl"
+        self.score_log = None
+
         # Runtime state
         self.model = None
         self.meta = None
@@ -61,12 +68,12 @@ class AnomalyInstance(threading.Thread):
     def load_and_bootstrap(self):
         log.info(f"Loading model from {self.checkpoint}...")
         self.model, self.meta = load_model(self.checkpoint, device="cpu")
-        
+
         log.info(f"Bootstrapping {self.context_hours}h context (Berkeley Local Time)...")
         # Fetch context specifically for the last N hours in local Berkeley time
         end_now = datetime.now(tz=LOCAL_TZ)
         start_now = end_now - timedelta(hours=self.context_hours)
-        
+
         self.context = fetch_context(
             hours=self.context_hours,
             pv_names=self.pvs,
@@ -76,6 +83,8 @@ class AnomalyInstance(threading.Thread):
             end=end_now
         )
         log.info(f"Bootstrap complete. Initial context: {self.context['X'].shape[0]} steps.")
+        self.score_log = open(self.score_log_path, "a", buffering=1)  # line-buffered
+        log.info(f"Score log: {self.score_log_path}")
 
     def run(self):
         try:
@@ -86,23 +95,27 @@ class AnomalyInstance(threading.Thread):
 
         step_sec = float(self.meta["step_sec"])
         seq_len = int(self.meta["seq_len"])
-        
+
         log.info(f"Starting inference loop (interval={self.interval}s, Berkeley Time)...")
-        while not self.stop_event.is_set():
-            start_time = time.monotonic()
-            try:
-                self.tick(step_sec, seq_len)
-            except Exception:
-                log.exception("Error during tick")
-            
-            elapsed = time.monotonic() - start_time
-            self.stop_event.wait(max(0, self.interval - elapsed))
+        try:
+            while not self.stop_event.is_set():
+                start_time = time.monotonic()
+                try:
+                    self.tick(step_sec, seq_len)
+                except Exception:
+                    log.exception("Error during tick")
+
+                elapsed = time.monotonic() - start_time
+                self.stop_event.wait(max(0, self.interval - elapsed))
+        finally:
+            if self.score_log:
+                self.score_log.close()
 
     def tick(self, step_sec, seq_len):
         # 1. Fetch latest raw points using Berkeley Local Time
         now = datetime.now(tz=LOCAL_TZ)
         query_start = now - timedelta(seconds=120)
-        
+
         new_data = {}
         latest_raw_values = {}
         for pv in self.pvs:
@@ -113,10 +126,10 @@ class AnomalyInstance(threading.Thread):
                     new_data[pv] = (t_raw, v_raw)
                     # Capture the absolute latest point for the console display
                     latest_raw_values[pv] = float(v_raw[-1])
-        
+
         if new_data:
             self.merge(new_data, step_sec, seq_len)
-            
+
         # 2. Run Inference and pass the true latest values for display
         self.inference(seq_len, latest_raw_values)
 
@@ -137,7 +150,7 @@ class AnomalyInstance(threading.Thread):
             new_grid = np.concatenate([old_t, [next_grid_point]])
             X_new = np.full((len(new_grid), len(self.pvs)), np.nan, dtype=np.float32)
             X_new[:-1] = old_X
-            
+
             # Fill new slot with the nearest point to the grid boundary
             for col, pv in enumerate(self.pvs):
                 if pv in new_data:
@@ -147,7 +160,7 @@ class AnomalyInstance(threading.Thread):
                     # Allow a small tolerance for grid alignment
                     if np.abs(raw_t[idx] - next_grid_point) < step_sec:
                         X_new[-1, col] = raw_v[idx]
-            
+
             # Slide window if full
             if np.all(np.isfinite(X_new[-1])):
                 if len(new_grid) > seq_len:
@@ -157,21 +170,21 @@ class AnomalyInstance(threading.Thread):
                     self.context["t_sec"] = new_grid
                     self.context["X"] = X_new
         else:
-            # Still in the same bucket; update the last slot with the 
+            # Still in the same bucket; update the last slot with the
             # absolute latest available data to keep inference fresh.
             for col, pv in enumerate(self.pvs):
                 if pv in new_data:
                     raw_t, raw_v = new_data[pv]
                     # Use the most recent point available from the archiver
                     self.context["X"][-1, col] = raw_v[-1]
-        
+
         self.context["last_update"] = now_epoch
 
     def inference(self, seq_len, display_values=None):
         X = self.context["X"]
         n_steps = X.shape[0]
-        
-        if n_steps < 4: return 
+
+        if n_steps < 4: return
 
         # 1. Masking (Machine Off < 200V)
         X_masked = X.copy()
@@ -216,11 +229,22 @@ class AnomalyInstance(threading.Thread):
                 status = "WARNING"
             score_str = f"{score:.4f}"
 
-        # 6. Publish to Console
-        # Use display_values (true raw) if available, otherwise fallback to last grid point
-        vals = [display_values.get(pv, "NaN") for pv in self.pvs] if display_values else X[-1].tolist()
-        now_local = datetime.now(tz=LOCAL_TZ).strftime('%H:%M:%S PST/PDT')
-        print(f"[{self.name}] {now_local} | Score: {score_str} | Status: {status} | PVs: {vals}")
+        # 6. Log to JSONL and publish to console
+        now_local = datetime.now(tz=LOCAL_TZ)
+        pv_vals = {pv: display_values.get(pv, float("nan")) for pv in self.pvs} if display_values else dict(zip(self.pvs, X[-1].tolist()))
+        entry = {
+            "ts": now_local.isoformat(timespec="seconds"),
+            "epoch": now_local.timestamp(),
+            "instance": self.name,
+            "pvs": pv_vals,
+            "score": None if status == "OFF" else round(float(score), 6),
+            "status": status,
+        }
+        if self.score_log:
+            self.score_log.write(json.dumps(entry) + "\n")
+
+        vals = list(pv_vals.values())
+        print(f"[{self.name}] {now_local.strftime('%H:%M:%S PST/PDT')} | Score: {score_str} | Status: {status} | PVs: {vals}")
 
 def main():
     config_path = PROJECT_ROOT / "config.json"
