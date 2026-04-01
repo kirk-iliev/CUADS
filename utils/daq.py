@@ -58,7 +58,8 @@ def get_pv(pv_name = 'SR:DCCT', start = datetime.now(), end = None, verbose = Fa
 	full_url = f"{BASE_URL}?{urlencode(params)}"
 
 	# Disable SSL verification if the internal node uses a self-signed cert
-	response = requests.get(full_url, verify=False)
+	# Bypass any system proxy settings which cause 403s on the control network
+	response = requests.get(full_url, verify=False, proxies={"http": None, "https": None})
 
 	if verbose and response.status_code != 200:
 		print(f"HTTP {response.status_code} for {pv_name} [{start.isoformat()} – {end.isoformat()}]")
