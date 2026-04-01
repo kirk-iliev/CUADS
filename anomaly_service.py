@@ -25,6 +25,8 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from caproto.threading.client import Context as CAContext
+
 from utils.daq import get_pv
 from models.oneclass_gru import load_model, compute_anomaly_scores
 from jobs.bootstrap_context import fetch_context, _parse_archiver_points
@@ -52,6 +54,11 @@ class AnomalyInstance(threading.Thread):
         self.context_hours = self.i_cfg.get("context_hours", 2)
 
         self.stop_event = threading.Event()
+
+        # CA output PV
+        self.score_pv_name = config["inference"].get("output_pvs", {}).get("score")
+        self._ca_ctx = None
+        self._score_pv = None
 
         # JSONL score log — one file per run, opened at bootstrap
         run_ts = datetime.now(tz=LOCAL_TZ).strftime("%Y%m%d_%H%M%S")
@@ -86,6 +93,11 @@ class AnomalyInstance(threading.Thread):
         self.score_log = open(self.score_log_path, "a", buffering=1)  # line-buffered
         log.info(f"Score log: {self.score_log_path}")
 
+        if self.score_pv_name:
+            self._ca_ctx = CAContext()
+            (self._score_pv,) = self._ca_ctx.get_pvs(self.score_pv_name)
+            log.info(f"CA score PV registered: {self.score_pv_name}")
+
     def run(self):
         try:
             self.load_and_bootstrap()
@@ -110,6 +122,8 @@ class AnomalyInstance(threading.Thread):
         finally:
             if self.score_log:
                 self.score_log.close()
+            if self._ca_ctx:
+                self._ca_ctx.disconnect()
 
     def tick(self, step_sec, seq_len):
         # 1. Fetch latest raw points using Berkeley Local Time
@@ -180,6 +194,16 @@ class AnomalyInstance(threading.Thread):
 
         self.context["last_update"] = now_epoch
 
+    def _publish_score(self, score):
+        """Publish anomaly score to EPICS PV via CA. score=None → NaN (machine off)."""
+        if self._score_pv is None:
+            return
+        value = float("nan") if score is None else score
+        try:
+            self._score_pv.write([value], timeout=2.0)
+        except Exception:
+            log.warning("CA write failed for %s", self.score_pv_name, exc_info=True)
+
     def inference(self, seq_len, display_values=None):
         X = self.context["X"]
         n_steps = X.shape[0]
@@ -242,6 +266,8 @@ class AnomalyInstance(threading.Thread):
         }
         if self.score_log:
             self.score_log.write(json.dumps(entry) + "\n")
+
+        self._publish_score(None if status == "OFF" else float(score))
 
         vals = list(pv_vals.values())
         print(f"[{self.name}] {now_local.strftime('%H:%M:%S PST/PDT')} | Score: {score_str} | Status: {status} | PVs: {vals}")

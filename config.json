@@ -1,7 +1,10 @@
 [
   {
     "instance_name": "LLRF_Modulators",
-    "description": "Anomaly detection for LLRF Capacitor Voltage Dividers on Modulators 1 and 2.",
+    "description": [
+      "One-class GRU streaming anomaly detection",
+      "for LLRF Modulator CapVoltageDivider PVs."
+    ],
     "pvs": [
       "LNRF:MOD1:CapVoltageDivider",
       "LNRF:MOD2:CapVoltageDivider"
@@ -29,7 +32,7 @@
       "threshold_scale_warning": 2.0,
       "threshold_scale_anomaly": 3.5,
       "output_pvs": {
-        "score": "LNRF:MOD:ANOMALY_SCORE",
+        "score": "LNRF:MOD1:CapVoltageDivider:AnomalyScore",
         "status": "LNRF:MOD:ANOMALY_STATUS"
       }
     },

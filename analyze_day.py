@@ -289,9 +289,9 @@ def plot_results(
     dt_scores = [datetime.fromtimestamp(t, tz=LOCAL_TZ) for t in t_center]
     dt_raw = [datetime.fromtimestamp(t, tz=LOCAL_TZ) for t in t_raw]
 
-    colors_pv = ["#42a5f5", "#ff7043", "#66bb6a", "#ffa726"]
+    colors_pv = ["#1565c0", "#d84315", "#2e7d32", "#e65100"]
 
-    fig = plt.figure(figsize=(14, 8), facecolor="#0f1117")
+    fig = plt.figure(figsize=(14, 8), facecolor="white")
     gs = GridSpec(2, 1, figure=fig, hspace=0.35, top=0.90, bottom=0.08, left=0.07, right=0.97)
 
     shared_ax = None
@@ -302,19 +302,19 @@ def plot_results(
         vals = X_raw[:, col]
         label = pv.split(":")[-1]
         ax_pv.plot(dt_raw, vals, lw=0.8, color=colors_pv[col % len(colors_pv)], label=label)
-    ax_pv.set_ylabel("PV Value", color="#aaa", fontsize=10)
+    ax_pv.set_ylabel("PV Value", color="#222222", fontsize=15)
     ax_pv.set_title(
         f"Raw PV Signals — {date_str}",
-        color="#e0e0e0",
-        fontsize=11,
+        color="#111111",
+        fontsize=16,
         pad=6,
     )
     ax_pv.legend(
         loc="upper right",
-        fontsize=9,
-        facecolor="#1a1d2e",
-        edgecolor="#2a2d3e",
-        labelcolor="#ddd",
+        fontsize=14,
+        facecolor="white",
+        edgecolor="#cccccc",
+        labelcolor="#222222",
     )
     shared_ax = ax_pv
 
@@ -333,18 +333,18 @@ def plot_results(
     ax_sc.set_ylim(0, y_top)
 
     for threshold, color, label in [
-        (threshold_warning, "#ffa726", f"Warning {threshold_warning:.4f}"),
-        (threshold_anomaly, "#ef5350", f"Anomaly {threshold_anomaly:.4f}"),
+        (threshold_warning, "#e65100", f"Warning {threshold_warning:.4f}"),
+        (threshold_anomaly, "#c62828", f"Anomaly {threshold_anomaly:.4f}"),
     ]:
         if threshold <= y_top:
-            ax_sc.axhspan(threshold, y_top, alpha=0.06, color=color, zorder=0)
-            ax_sc.axhline(threshold, color=color, lw=0.8, ls="--", alpha=0.7, label=label)
+            ax_sc.axhspan(threshold, y_top, alpha=0.10, color=color, zorder=0)
+            ax_sc.axhline(threshold, color=color, lw=1.0, ls="--", alpha=0.85, label=label)
         else:
             # Threshold is above the visible range — annotate with an arrow
             ax_sc.annotate(
                 f"▲ {label}",
                 xy=(0.01, 0.97), xycoords="axes fraction",
-                color=color, fontsize=8, va="top",
+                color=color, fontsize=13, va="top",
             )
 
     # Colour points by severity
@@ -352,12 +352,12 @@ def plot_results(
     sc_vals = scores[valid]
     sc_times = [dt_scores[i] for i in range(len(scores)) if valid[i]]
     point_colors = [
-        "#ef5350" if s > threshold_anomaly else "#ffa726" if s > threshold_warning else "#4fc3f7"
+        "#c62828" if s > threshold_anomaly else "#e65100" if s > threshold_warning else "#1565c0"
         for s in sc_vals
     ]
-    ax_sc.scatter(sc_times, sc_vals, c=point_colors, s=4, zorder=3, linewidths=0)
+    ax_sc.scatter(sc_times, sc_vals, c=point_colors, s=6, zorder=3, linewidths=0)
     # Let Matplotlib see the NaNs so it breaks the line and creates a clean visual gap
-    ax_sc.plot(dt_scores, scores, color="#4fc3f7", lw=0.7, alpha=0.5, zorder=2)
+    ax_sc.plot(dt_scores, scores, color="#1565c0", lw=0.9, alpha=0.5, zorder=2)
 
     noise_label = f"  |  noise σ={noise_std}" if noise_std > 0.0 else ""
     if step_sec < 60:
@@ -369,27 +369,27 @@ def plot_results(
     ax_sc.set_title(
         f"Anomaly Score — {date_str}  "
         f"(seq_len={seq_len} × {step_label} steps{noise_label})",
-        color="#e0e0e0",
-        fontsize=11,
+        color="#111111",
+        fontsize=16,
         pad=6,
     )
-    ax_sc.set_ylabel("Anomaly Score", color="#aaa", fontsize=10)
-    ax_sc.set_xlabel("Time (PST/PDT)", color="#aaa", fontsize=10)
+    ax_sc.set_ylabel("Anomaly Score", color="#222222", fontsize=15)
+    ax_sc.set_xlabel("Time (PST/PDT)", color="#222222", fontsize=15)
     ax_sc.legend(
         loc="upper right",
-        fontsize=9,
-        facecolor="#1a1d2e",
-        edgecolor="#2a2d3e",
-        labelcolor="#ddd",
+        fontsize=14,
+        facecolor="white",
+        edgecolor="#cccccc",
+        labelcolor="#222222",
     )
 
     # ── Common styling ────────────────────────────────────────────────────
     for ax in (ax_pv, ax_sc):
-        ax.set_facecolor("#1a1d2e")
-        ax.tick_params(colors="#888", which="both", labelsize=9)
-        ax.spines[:].set_color("#2a2d3e")
+        ax.set_facecolor("#f8f9fa")
+        ax.tick_params(colors="#333333", which="both", labelsize=14)
+        ax.spines[:].set_color("#cccccc")
         for label in ax.get_xticklabels() + ax.get_yticklabels():
-            label.set_color("#888")
+            label.set_color("#333333")
         # Pin x-axis to exactly midnight → midnight in Pacific Time
         ax.set_xlim(day_start_dt, day_end_dt)
         # tz=LOCAL_TZ ensures tick labels are rendered in Pacific Time, not the
@@ -400,10 +400,17 @@ def plot_results(
 
     fig.suptitle(
         f"LLRF Anomaly Detection — {date_str}",
-        color="#4fc3f7",
-        fontsize=13,
+        color="#1565c0",
+        fontsize=18,
         fontweight="bold",
     )
+
+    # Always save a vectorized PDF (dpi irrelevant for vector output)
+    figures_dir = Path(__file__).resolve().parent / "data" / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = figures_dir / f"anomaly_{date_str}.pdf"
+    fig.savefig(pdf_path, bbox_inches="tight", facecolor=fig.get_facecolor())
+    print(f"Figure saved → {pdf_path}")
 
     if out_path:
         fig.savefig(out_path, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
