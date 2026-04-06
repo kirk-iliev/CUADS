@@ -27,7 +27,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from caproto.threading.client import Context as CAContext
 
-from utils.daq import get_pv
+from utils.daq import get_pv, BASE_URL
 from models.oneclass_gru import load_model, compute_anomaly_scores
 from jobs.bootstrap_context import fetch_context, _parse_archiver_points
 from utils.training_service import run_training_for_instance
@@ -59,6 +59,8 @@ class AnomalyInstance(threading.Thread):
         self.score_pv_name = config["inference"].get("output_pvs", {}).get("score")
         self._ca_ctx = None
         self._score_pv = None
+        # Check if we are in tunnel mode (localhost/127.0.0.1)
+        self.tunnel_mode = "localhost" in str(BASE_URL) or "127.0.0.1" in str(BASE_URL)
 
         # JSONL score log — one file per run, opened at bootstrap
         run_ts = datetime.now(tz=LOCAL_TZ).strftime("%Y%m%d_%H%M%S")
@@ -94,9 +96,12 @@ class AnomalyInstance(threading.Thread):
         log.info(f"Score log: {self.score_log_path}")
 
         if self.score_pv_name:
-            self._ca_ctx = CAContext()
-            (self._score_pv,) = self._ca_ctx.get_pvs(self.score_pv_name)
-            log.info(f"CA score PV registered: {self.score_pv_name}")
+            if not self.tunnel_mode:
+                self._ca_ctx = CAContext()
+                (self._score_pv,) = self._ca_ctx.get_pvs(self.score_pv_name)
+                log.info(f"CA score PV registered: {self.score_pv_name}")
+            else:
+                log.info(f"[{self.name}] SSH Tunnel detected (via {BASE_URL}). EPICS publishing to {self.score_pv_name} suppressed.")
 
     def run(self):
         try:

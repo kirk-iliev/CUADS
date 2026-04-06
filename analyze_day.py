@@ -316,6 +316,7 @@ def plot_results(
         edgecolor="#cccccc",
         labelcolor="#222222",
     )
+    ax_pv.set_ylim(220,240)
     shared_ax = ax_pv
 
     # ── Bottom panel: anomaly scores ──────────────────────────────────────
@@ -399,7 +400,7 @@ def plot_results(
         plt.setp(ax.xaxis.get_majorticklabels(), rotation=30, ha="right")
 
     fig.suptitle(
-        f"LLRF Anomaly Detection — {date_str}",
+        f"Linac Modulator Anomaly Detection — {date_str}",
         color="#1565c0",
         fontsize=18,
         fontweight="bold",
